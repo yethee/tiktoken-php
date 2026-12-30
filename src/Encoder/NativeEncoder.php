@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Yethee\Tiktoken\Encoder;
 
 use Override;
+use SplMinHeap;
 use Stringable;
 use Yethee\Tiktoken\Encoder;
 use Yethee\Tiktoken\Exception\RegexError;
@@ -13,16 +14,15 @@ use Yethee\Tiktoken\Vocab\Vocab;
 
 use function array_map;
 use function array_merge;
-use function array_splice;
 use function count;
 use function implode;
+use function intdiv;
 use function preg_last_error_msg;
 use function preg_match_all;
+use function range;
 use function sprintf;
 use function strlen;
 use function substr;
-
-use const PHP_INT_MAX;
 
 /** @psalm-import-type NonEmptyByteVector from EncodeUtil */
 final class NativeEncoder implements Encoder, Stringable
@@ -144,64 +144,75 @@ final class NativeEncoder implements Encoder, Stringable
      */
     private function mergeBytePairs(string $piece): array
     {
-        $parts = [];
+        $length = strlen($piece);
 
-        for ($i = 0; $i <= strlen($piece); $i++) {
-            $parts[] = [$i, PHP_INT_MAX];
-        }
+        // Parts are identified by their offset in the piece, one byte each at first.
+        $next = range(1, $length);
+        $previous = range(-1, $length - 2);
 
-        $getRank = function (array $parts, int $startIndex, int $skip = 0) use (&$piece): int {
-            if (($startIndex + $skip + 2) >= count($parts)) {
-                return PHP_INT_MAX;
-            }
+        // Rank of a part joined with the next one, by offset of the part.
+        $ranks = [];
 
-            $offset = $parts[$startIndex][0];
-            $length = $parts[$startIndex + $skip + 2][0] - $offset;
+        // Candidates for the next merge, lowest rank first, then from left to right.
+        // A candidate is outdated when its rank differs from the one in $ranks.
+        /** @var SplMinHeap<int> $candidates */
+        $candidates = new SplMinHeap();
 
-            return $this->vocab->tryGetRank(substr($piece, $offset, $length)) ?? PHP_INT_MAX;
-        };
+        for ($offset = 0; $offset < $length - 1; $offset++) {
+            $rank = $this->vocab->tryGetRank(substr($piece, $offset, 2));
 
-        for ($i = 0; $i < count($parts) - 2; $i++) {
-            $parts[$i][1] = $getRank($parts, $i);
-        }
-
-        while (count($parts) > 1) {
-            $minRank = PHP_INT_MAX;
-            $partIndex = 0;
-            $stop = count($parts) - 1;
-
-            for ($i = 0; $i < $stop; $i++) {
-                if ($minRank <= $parts[$i][1]) {
-                    continue;
-                }
-
-                $minRank = $parts[$i][1];
-                $partIndex = $i;
-            }
-
-            if ($minRank === PHP_INT_MAX) {
-                break;
-            }
-
-            array_splice($parts, $partIndex + 1, 1);
-
-            $parts[$partIndex][1] = $getRank($parts, $partIndex);
-
-            if ($partIndex <= 0) {
+            if ($rank === null) {
                 continue;
             }
 
-            $parts[$partIndex - 1][1] = $getRank($parts, $partIndex - 1);
+            $ranks[$offset] = $rank;
+            $candidates->insert($rank * $length + $offset);
         }
 
-        $stop = count($parts) - 1;
+        while (! $candidates->isEmpty()) {
+            $candidate = $candidates->extract();
+            $offset = $candidate % $length;
+
+            if (($ranks[$offset] ?? null) !== intdiv($candidate, $length)) {
+                continue;
+            }
+
+            $merged = $next[$offset];
+            $end = $next[$merged];
+            $next[$offset] = $end;
+            unset($ranks[$offset], $ranks[$merged]);
+
+            if ($end < $length) {
+                $previous[$end] = $offset;
+                $rank = $this->vocab->tryGetRank(substr($piece, $offset, $next[$end] - $offset));
+
+                if ($rank !== null) {
+                    $ranks[$offset] = $rank;
+                    $candidates->insert($rank * $length + $offset);
+                }
+            }
+
+            $before = $previous[$offset];
+
+            if ($before < 0) {
+                continue;
+            }
+
+            unset($ranks[$before]);
+            $rank = $this->vocab->tryGetRank(substr($piece, $before, $end - $before));
+
+            if ($rank === null) {
+                continue;
+            }
+
+            $ranks[$before] = $rank;
+            $candidates->insert($rank * $length + $before);
+        }
+
         $res = [];
 
-        for ($i = 0; $i < $stop; $i++) {
-            $offset = $parts[$i][0];
-            $length = $parts[$i + 1][0] - $offset;
-
-            $res[] = $this->vocab->getRank(substr($piece, $offset, $length));
+        for ($offset = 0; $offset < $length; $offset = $next[$offset]) {
+            $res[] = $this->vocab->getRank(substr($piece, $offset, $next[$offset] - $offset));
         }
 
         return $res;
